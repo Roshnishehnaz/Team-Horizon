@@ -1,189 +1,190 @@
-# ui_app.py
-"""
-Streamlit frontend for the AI Personal Finance Chatbot
-- Friendly UI: sidebar profile, chat area, savings tracker, tax reminder
-- Integrates with backend endpoints if available:
-    POST /chat            -> {"user_id","message"}  returns {"reply"}
-    POST /bank-sync       -> {"user_id","provider_token"} returns {"status","transactions_count"}
-    GET  /recommendations/{user_id} returns {"recommendations": [...]}
-- Set API endpoint with env var API_BASE (default http://localhost:8000)
-"""
-import streamlit as st
-import os
-import requests
-from datetime import date
+# Install dependencies
+!pip install gradio transformers accelerate
 
-API_BASE = os.getenv("API_BASE", "http://localhost:8000")
+import gradio as gr
+import sqlite3
+import math
+from pathlib import Path
+from transformers import pipeline, AutoTokenizer, AutoModelForCausalLM
 
-st.set_page_config(page_title="Friendly Finance Chatbot", layout="wide", page_icon="💬")
-st.title("💬 Friendly Finance Chatbot")
-st.markdown("A simple, human-like assistant for **savings, taxes, and investments** — chat naturally and get helpful tips.")
+# ----------------- Granite Model (two ways) -----------------
+# High-level pipeline
+pipe = pipeline("text-generation", model="ibm-granite/granite-3.3-2b-instruct")
 
-# -----------------------
-# Sidebar - Profile
-# -----------------------
-with st.sidebar:
-    st.header("👤 Your Profile")
-    user_id = st.text_input("User ID (for demo)", value="user_demo")
-    name = st.text_input("Name", value="Guest")
-    monthly_income = st.number_input("Monthly income (₹)", min_value=0, step=1000, value=30000)
-    monthly_expenses = st.number_input("Monthly expenses (₹)", min_value=0, step=500, value=18000)
-    financial_goal = st.text_input("Goal (e.g., Emergency fund, Car, Home)", value="Emergency fund")
-    save_profile = st.button("Save profile")
-    if save_profile:
-        st.success(f"Profile saved — Hi {name}! 👋")
-    st.markdown("---")
-    st.markdown("🔒 *Data shown here is demo-only. Connect a bank to enable real transaction syncing.*")
-    st.caption(f"Today: {date.today().strftime('%b %d, %Y')}")
+# Low-level AutoModel
+tokenizer = AutoTokenizer.from_pretrained("ibm-granite/granite-3.3-2b-instruct")
+model = AutoModelForCausalLM.from_pretrained("ibm-granite/granite-3.3-2b-instruct")
 
-# Initialize session state for messages & transactions
-if "messages" not in st.session_state:
-    st.session_state.messages = []  # list of (role, text)
-if "transactions" not in st.session_state:
-    st.session_state.transactions = []  # list of dicts {date, amount, desc}
+def granite_pipeline_chat(user_input: str) -> str:
+    messages = [{"role": "user", "content": user_input}]
+    out = pipe(messages, max_new_tokens=200, do_sample=True, temperature=0.7)
+    # handle output format
+    if isinstance(out[0]["generated_text"], list):
+        return out[0]["generated_text"][-1]["content"]
+    return out[0]["generated_text"]
 
-# -----------------------
-# Main layout - columns
-# -----------------------
-chat_col, tools_col = st.columns([2.2, 1])
+def granite_automodel_chat(user_input: str) -> str:
+    messages = [{"role": "user", "content": user_input}]
+    inputs = tokenizer.apply_chat_template(
+        messages,
+        add_generation_prompt=True,
+        tokenize=True,
+        return_dict=True,
+        return_tensors="pt",
+    ).to(model.device)
 
-# ---- Chat column ----
-with chat_col:
-    st.subheader("💬 Chat with your finance guide")
-    # show conversation
-    for role, msg in st.session_state.messages:
-        if role == "user":
-            st.markdown(f"**You:** {msg}")
-        else:
-            st.markdown(f"**Bot:** {msg}")
+    outputs = model.generate(**inputs, max_new_tokens=200, do_sample=True, temperature=0.7)
+    new_tokens = outputs[0][inputs["input_ids"].shape[-1]:]
+    return tokenizer.decode(new_tokens, skip_special_tokens=True)
 
-    user_message = st.text_input("Ask a question (e.g., 'How much can I save?', 'Tax tips?')", key="user_input")
+# ----------------- Database -----------------
+DB_PATH = Path("data.db")
 
-    def append_and_show(user_msg, bot_reply):
-        st.session_state.messages.append(("user", user_msg))
-        st.session_state.messages.append(("bot", bot_reply))
-        # re-run to show updated conversation (Streamlit keeps session_state)
-    send = st.button("Send")
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute('''
+    CREATE TABLE IF NOT EXISTS profile (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT,
+        age INTEGER,
+        monthly_income REAL,
+        monthly_expenses REAL,
+        risk_tolerance TEXT
+    )
+    ''')
+    conn.commit()
+    conn.close()
 
-    if send and user_message.strip():
-        # try backend chat API, else fallback to simple local replies
-        payload = {"user_id": user_id, "message": user_message}
-        try:
-            r = requests.post(f"{API_BASE}/chat", json=payload, timeout=6)
-            if r.ok:
-                bot_text = r.json().get("reply", "Sorry, I couldn't generate a reply.")
-            else:
-                bot_text = "Sorry — chat service returned an error. I'll try to help anyway."
-        except Exception:
-            # fallback simple rules
-            m = user_message.lower()
-            if "save" in m:
-                savings = monthly_income - monthly_expenses
-                if savings > 0:
-                    bot_text = f"Good news — you can save around ₹{savings} per month. Try saving 20% consistently."
-                else:
-                    bot_text = "It looks like expenses are higher than income. Let's identify non-essential spends to cut back."
-            elif "tax" in m:
-                bot_text = "Reminder: File taxes by 31st July. Consider 80C-equivalent tax-saving instruments (ELSS/PPF/NPS)."
-            elif "invest" in m:
-                bot_text = "Start small: SIPs in diversified mutual funds or a recurring deposit can be a good start."
-            else:
-                bot_text = "I can help with savings, tax reminders, investments and simple budgeting. Try asking something specific!"
-        append_and_show(user_message, bot_text)
-        st.experimental_rerun()
+def save_profile(name, age, monthly_income, monthly_expenses, risk_tolerance):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute('''
+        INSERT INTO profile (name, age, monthly_income, monthly_expenses, risk_tolerance)
+        VALUES (?, ?, ?, ?, ?)
+    ''', (name, age, monthly_income, monthly_expenses, risk_tolerance))
+    conn.commit()
+    pid = c.lastrowid
+    conn.close()
+    return f"Profile saved ✅ (id={pid})"
 
-    st.markdown("---")
-    st.subheader("🗂 Conversation Actions")
-    cols = st.columns(3)
-    if cols[0].button("Clear Chat"):
-        st.session_state.messages = []
-        st.success("Chat cleared.")
-    if cols[1].button("Get Recommendations"):
-        # call recommendations endpoint
-        try:
-            r = requests.get(f"{API_BASE}/recommendations/{user_id}", timeout=6)
-            if r.ok:
-                recs = r.json().get("recommendations", [])
-            else:
-                recs = ["Unable to fetch recommendations from server."]
-        except Exception:
-            recs = [
-                "Save at least 20% of income monthly.",
-                "Look into tax-exempt investments.",
-                "Start a small SIP and increase with salary hikes."
-            ]
-        st.info("🔎 Recommendations")
-        for rec in recs:
-            st.write("• " + rec)
+# ----------------- Finance Engine -----------------
+def compute_simple_tax(annual_income: float, deductions: float = 0.0, country: str = "IN"):
+    taxable = max(0.0, annual_income - deductions)
+    tax = 0.0
+    if country.upper() == "IN":
+        brackets = [(250000,0.0),(250000,0.05),(500000,0.2),(float("inf"),0.3)]
+        prev = 0
+        for bracket_amount, rate in brackets:
+            amount = min(bracket_amount, max(0, taxable - prev))
+            tax += amount * rate
+            prev += amount
+            if prev >= taxable:
+                break
+    else:
+        tax = taxable * 0.18
+    return {"taxable_income": taxable, "tax_liability": round(tax,2)}
 
-    # quick demo transactions viewer
-    if st.session_state.transactions:
-        st.markdown("**Recent transactions (demo):**")
-        for t in st.session_state.transactions[-5:]:
-            amt = t.get("amount")
-            desc = t.get("description", t.get("desc", ""))
-            dt = t.get("date", "")
-            st.write(f"- {dt}: {desc} — ₹{amt}")
+def savings_goal_months(goal_amount, current_savings, monthly_contribution, annual_rate_percent):
+    r = annual_rate_percent / 100.0
+    monthly_r = r / 12.0
+    if monthly_r == 0:
+        if monthly_contribution <= 0:
+            return {"months": None, "message": "Monthly contribution must be > 0 or positive return needed."}
+        months = max(0, (goal_amount - current_savings) / monthly_contribution)
+        return {"months": math.ceil(months)}
+    PV = current_savings
+    PMT = monthly_contribution
+    n = 0
+    while True:
+        fv = PV * ((1+monthly_r)**n) + PMT * ((((1+monthly_r)**n)-1)/monthly_r)
+        if fv >= goal_amount or n>1000:
+            break
+        n += 1
+    if n>1000:
+        return {"months": None, "message": "Goal not reachable with given inputs."}
+    return {"months": n, "years": round(n/12.0,2)}
 
-# ---- Tools column ----
-with tools_col:
-    st.subheader("📊 Budget & Savings")
-    st.metric("Monthly Income (₹)", monthly_income)
-    st.metric("Monthly Expenses (₹)", monthly_expenses)
-    monthly_savings = monthly_income - monthly_expenses
-    st.metric("Estimated Savings (₹)", monthly_savings)
+def recommend_allocation(risk: str):
+    if risk == "low":
+        return {"equity_pct": 30, "debt_pct": 60, "cash_pct": 10}
+    if risk == "medium":
+        return {"equity_pct": 50, "debt_pct": 40, "cash_pct": 10}
+    return {"equity_pct": 70, "debt_pct": 25, "cash_pct": 5}
 
-    savings_goal = st.number_input("Savings target per month (₹)", min_value=0, step=500, value=int(max(0, monthly_savings)))
-    if savings_goal > 0:
-        progress = min(max(monthly_savings / savings_goal, 0.0), 1.0) if savings_goal > 0 else 0.0
-        st.progress(progress)
-        if progress >= 1.0:
-            st.success(f"🎉 Goal met! You saved ₹{monthly_savings} this month.")
-        else:
-            st.info(f"You're {int(progress*100)}% towards your monthly target.")
+def project_portfolio(value: float, allocation: dict, years: int = 10):
+    returns = {"equity": 0.08, "debt": 0.05, "cash": 0.02}
+    eq = value * allocation.get("equity_pct",50)/100.0
+    debt = value * allocation.get("debt_pct",40)/100.0
+    cash = value * allocation.get("cash_pct",10)/100.0
+    total = eq*((1+returns["equity"])**years) + debt*((1+returns["debt"])**years) + cash*((1+returns["cash"])**years)
+    return {"projected_value": round(total,2)}
 
-    st.markdown("---")
-    st.subheader("📅 Tax Reminder")
-    st.warning("⚠️ File your tax returns before **31st July 2025** (local deadline shown for demo).")
-    st.write("Tip: Use tax-saving instruments like ELSS / PPF / NPS or their local equivalents.")
+# ----------------- Gradio UI -----------------
+init_db()
+chat_history = []
 
-    st.markdown("---")
-    st.subheader("🔗 Bank Account (Demo)")
-    st.write("Connect a bank for real transaction sync (demo button below uses a safe stub).")
-    if st.button("Sync demo bank (safe stub)"):
-        try:
-            r = requests.post(f"{API_BASE}/bank-sync", json={"user_id": user_id, "provider_token": "demo_token"}, timeout=6)
-            if r.ok:
-                cnt = r.json().get("transactions_count", 0)
-                st.success(f"Bank synced: {cnt} transactions added (demo).")
-                # fetch transactions from backend recommendations endpoint or rely on local stub
-                # for demo we'll just add to session state
-                demo_txns = [
-                    {"date": "2025-09-01", "amount": -12.5, "description": "Coffee"},
-                    {"date": "2025-09-02", "amount": -450.0, "description": "Groceries"},
-                    {"date": "2025-09-05", "amount": 20000.0, "description": "Salary"},
-                ]
-                st.session_state.transactions.extend(demo_txns)
-            else:
-                st.error("Bank sync failed on server.")
-        except Exception:
-            # fallback demo
-            st.session_state.transactions.extend([
-                {"date": "2025-09-01", "amount": -12.5, "description": "Coffee"},
-                {"date": "2025-09-02", "amount": -450.0, "description": "Groceries"},
-                {"date": "2025-09-05", "amount": 20000.0, "description": "Salary"},
-            ])
-            st.success("Demo bank synced locally.")
+def chatbot(user_input, method):
+    global chat_history
+    chat_history.append(f"**You:** {user_input}")
 
-    st.markdown("---")
-    st.subheader("⭐ Quick Tips")
-    st.write("- Automate small monthly savings (SIP / recurring deposit).")
-    st.write("- Review subscriptions and cut unused ones.")
-    st.write("- Keep emergency fund of 3–6 months expenses.")
+    if method == "pipeline":
+        reply = granite_pipeline_chat(user_input)
+    else:
+        reply = granite_automodel_chat(user_input)
 
-# -----------------------
-# Footer
-# -----------------------
-st.markdown("---")
-st.markdown("Built with ❤️ using **Python + Streamlit**. Planned integrations: IBM Watson, HuggingFace, Granite, and secure bank sync.")
-st.caption("Tip: Set API_BASE environment variable if your backend is on another host (e.g., http://192.168.1.10:8000).")
+    chat_history.append(f"**Bot:** {reply.strip()}")
+    return "\n\n".join(chat_history)
+
+with gr.Blocks() as demo:
+    gr.Markdown("# 💰 SmartSave — Personal Finance Chatbot (Granite AI)")
+
+    with gr.Tab("📄 Profile"):
+        name = gr.Textbox(label="Name")
+        age = gr.Number(label="Age", value=25)
+        income = gr.Number(label="Monthly Income", value=50000)
+        expenses = gr.Number(label="Monthly Expenses", value=20000)
+        risk = gr.Dropdown(choices=["low","medium","high"], value="medium", label="Risk Tolerance")
+        save_btn = gr.Button("Save Profile")
+        save_out = gr.Textbox(label="Result")
+        save_btn.click(fn=save_profile, inputs=[name, age, income, expenses, risk], outputs=save_out)
+
+    with gr.Tab("💬 Chat"):
+        chat_in = gr.Textbox(label="Ask SmartSave", placeholder="Ask me anything about savings, tax, or investments...")
+        method = gr.Radio(choices=["pipeline","automodel"], value="pipeline", label="Granite Mode")
+        chat_out = gr.Textbox(label="Conversation", lines=15)
+        chat_btn = gr.Button("Send")
+        chat_btn.click(fn=chatbot, inputs=[chat_in, method], outputs=chat_out)
+
+    with gr.Tab("🛠️ Calculators"):
+        gr.Markdown("### Tax Estimation")
+        ann_income = gr.Number(label="Annual Income", value=600000)
+        ded = gr.Number(label="Deductions", value=0)
+        tax_btn = gr.Button("Estimate Tax")
+        tax_out = gr.JSON(label="Tax Result")
+        tax_btn.click(fn=compute_simple_tax, inputs=[ann_income, ded], outputs=tax_out)
+
+        gr.Markdown("### Savings Goal")
+        goal = gr.Number(label="Goal Amount", value=1000000)
+        current = gr.Number(label="Current Savings", value=0)
+        contrib = gr.Number(label="Monthly Contribution", value=5000)
+        rate = gr.Number(label="Annual Interest Rate (%)", value=6.0)
+        save_btn2 = gr.Button("Calculate")
+        save_out2 = gr.JSON(label="Savings Result")
+        save_btn2.click(fn=savings_goal_months, inputs=[goal, current, contrib, rate], outputs=save_out2)
+
+        gr.Markdown("### Investment Projection")
+        invest_val = gr.Number(label="Current Value", value=10000)
+        years = gr.Number(label="Years", value=10)
+        risk2 = gr.Dropdown(choices=["low","medium","high"], value="medium", label="Risk Tolerance")
+        proj_btn = gr.Button("Project Portfolio")
+        proj_out = gr.JSON(label="Projection Result")
+
+        def project_wrapper(val, risk, years):
+            alloc = recommend_allocation(risk)
+            proj = project_portfolio(val, alloc, years)
+            return {"allocation": alloc, "projection": proj}
+
+        proj_btn.click(fn=project_wrapper, inputs=[invest_val, risk2, years], outputs=proj_out)
+
+demo.launch()
